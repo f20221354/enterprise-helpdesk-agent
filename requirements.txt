@@ -1,0 +1,43 @@
+# ---------------------------------------------------------------------------
+# Enterprise Helpdesk Workflow Agent -- dependencies
+#
+# Design note: everything here runs locally. The only dependency that talks to
+# the network at *runtime* is `anthropic`, and that path is OPTIONAL -- the
+# agent falls back to a deterministic drafter when no API key is present.
+# That is what lets the test suite and the eval harness run in CI with no
+# secrets and no flakiness.
+# ---------------------------------------------------------------------------
+
+# --- Agent orchestration ---------------------------------------------------
+# LangGraph gives us the state machine: typed state, nodes, edges, and the
+# conditional routing we need for the escalation branch.
+langgraph>=0.2.0,<0.7
+langchain-core>=0.3.0,<0.4          # LangGraph's shared primitives
+
+# --- Vector store / RAG ----------------------------------------------------
+# Chroma runs fully embedded (a local DuckDB+Parquet-style store on disk), so
+# there is no server to start. Its default embedding function is an ONNX build
+# of all-MiniLM-L6-v2 (~90MB, downloaded once), which needs onnxruntime.
+chromadb>=0.5.0,<2
+onnxruntime>=1.17.0                 # CPU inference for the default embedder
+
+# Pinned deliberately. tokenizers 1.0 dropped `Tokenizer.enable_truncation`,
+# which chromadb's bundled ONNX MiniLM embedder still calls -- installing
+# without this pin gives an AttributeError on the first embed() call.
+tokenizers>=0.20,<1.0
+
+# --- MCP (Model Context Protocol) ------------------------------------------
+# The official Python SDK. We use it to expose our mock data-source lookups
+# as real MCP tools over stdio.
+mcp>=1.2.0
+
+# --- Optional LLM path -----------------------------------------------------
+# Used only when ANTHROPIC_API_KEY is set. See src/config.py:MODEL_NAME.
+anthropic>=0.40.0
+
+# --- Config ----------------------------------------------------------------
+python-dotenv>=1.0.0                # loads .env for local development
+
+# --- Testing ---------------------------------------------------------------
+pytest>=8.0.0
+pytest-asyncio>=0.23.0              # the MCP server handlers are async

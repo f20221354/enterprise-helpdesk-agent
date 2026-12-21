@@ -1,0 +1,27 @@
+# Secrets -- never commit. .env.example is the template that IS committed.
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Chroma's persisted index. Regenerate with `python -m src.ingest --reset`.
+#
+# Deliberately ignored: it is derived data, it is large, and a stale committed
+# index that disagrees with data/ is a confusing bug. See README "Deploying to
+# Vercel" for the one case where you build it ahead of time instead.
+.chroma/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+
+# Vercel
+.vercel

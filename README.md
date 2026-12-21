@@ -1,2 +1,438 @@
-# enterprise-helpdesk-agent
-LangGraph agent that triages IT/HR requests, answers from company policy with inline citations, and escalates to a human when confidence is low. RAG over Chroma, MCP tool wrappers, and a golden-dataset eval that gates CI.
+# Enterprise Helpdesk Workflow Agent
+
+An agentic workflow that triages an incoming IT/HR request, retrieves the
+relevant company policy from a vector store, drafts a **grounded, cited**
+reply, verifies its own work, and **escalates to a human** when it is not
+confident enough to answer.
+
+Built with LangGraph, Chroma, and MCP. Runs end to end on a laptop with one
+`pip install` and no API key.
+
+```
+                    ┌─────────────────────┐
+                    │       START         │
+                    └──────────┬──────────┘
+                               ▼
+                    ┌─────────────────────┐
+                    │  classify_request   │  weighted keywords + ticket lookup
+                    └──────────┬──────────┘
+                               │
+             unknown / low confidence / unreadable record
+                               ├──────────────────────────────┐
+                               ▼                              │
+                    ┌─────────────────────┐                   │
+                    │   retrieve_policy   │  Chroma + MCP tools
+                    └──────────┬──────────┘                   │
+                               │                              │
+                  no policy match / data missing              │
+                               ├──────────────────────────────┤
+                               ▼                              │
+                    ┌─────────────────────┐                   │
+                    │   draft_response    │  template, or Claude
+                    └──────────┬──────────┘                   │
+                               ▼                              │
+                    ┌─────────────────────┐                   │
+                    │     self_check      │  6 grounding checks
+                    └──────────┬──────────┘                   │
+                               │                              │
+                 low confidence / ungrounded citation         │
+                               ├──────────────────────────────┤
+                               ▼                              ▼
+                    ┌─────────────────────┐      ┌─────────────────────┐
+                    │  finalise_answer    │      │ escalate_to_human   │
+                    └──────────┬──────────┘      └──────────┬──────────┘
+                               └───────────┬────────────────┘
+                                           ▼
+                                        ┌──────┐
+                                        │ END  │
+                                        └──────┘
+```
+
+---
+
+## Quick start
+
+```bash
+python3.11 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+
+python -m src.ingest --reset          # build the vector index (one-off)
+python -m src.agent --demo --trace    # see every path through the graph
+```
+
+Ask it something:
+
+```bash
+python -m src.agent "How many weeks of parental leave do I get?" -r E1001
+python -m src.agent "Can I bring my dog to the office?"          # escalates
+```
+
+Run the tests and the evaluation:
+
+```bash
+pytest                     # 172 tests
+python eval/run_eval.py    # golden-dataset eval; non-zero exit on regression
+```
+
+> **Python 3.11 is recommended.** `chromadb` and the ONNX embedding runtime do
+> not yet publish reliable wheels for 3.14.
+
+---
+
+## Architecture
+
+### The graph (`src/graph.py`)
+
+State is a `TypedDict` (`HelpdeskState`). Each node returns a *partial* dict
+that LangGraph merges into the running state. Only `trace` uses a reducer
+(`operator.add`), so it accumulates into a full audit trail rather than being
+overwritten.
+
+| Node | Does | Escalates when |
+|---|---|---|
+| `classify_request` | Scores the text against weighted keyword sets; resolves any referenced ticket id for extra evidence | category is `unknown`, confidence `< 0.35`, or a referenced record is unreadable |
+| `retrieve_policy` | Queries Chroma, re-ranks by category prior, looks up employee/ticket records over the MCP tool layer | nothing clears the `0.25` similarity floor, or a lookup failed |
+| `draft_response` | Writes a cited reply (template by default, Claude when a key is present) | — |
+| `self_check` | Runs 6 grounding checks and computes final confidence | confidence `< 0.45`, or a citation is missing/fabricated |
+| `finalise_answer` | Marks the run answered | — |
+| `escalate_to_human` | Routes to the right queue with a reason and the context already gathered | — |
+
+**Why three escalation branches instead of one.** "Confidence is low" and
+"data is missing" are different failures that become knowable at different
+points. We cannot know the corpus has no answer until after retrieval, and
+cannot know the draft is ungrounded until after self-check. Checking only at
+the end would mean doing work we already know is pointless, and would lose the
+specific reason the human needs.
+
+**Why classification and routing are deterministic.** The LLM only affects
+*wording*. Every decision — category, retrieval, escalation — is reproducible,
+which is what makes the eval a regression test rather than a weather report.
+`self_check` can reject a draft but never edit it; a verifier that can rewrite
+tends to rationalise.
+
+### RAG (`src/ingest.py`)
+
+```
+data/*.md ─▶ parse front matter ─▶ split on ## headings ─▶ embed ─▶ Chroma
+```
+
+- **Heading-aware chunking**, not a fixed character window. Policy documents
+  are already written in self-contained sections ("Carryover", "Sick leave"),
+  so chunking on those boundaries means a retrieved chunk is a complete
+  thought. A blind 500-character window routinely cuts a rule in half and
+  strands an exception from the rule it modifies. Oversized sections still get
+  a windowed sub-split with overlap.
+- **Chunk text is prefixed with `Title > Heading`.** "Carryover" alone is
+  ambiguous to an embedder; "Paid Time Off Policy > Carryover" is not.
+- **Metadata carries the source filename.** This is the entire basis of
+  citation — the retrieval node cannot cite what ingestion did not record.
+- **Deterministic chunk ids**, so re-running ingestion upserts instead of
+  duplicating.
+- **Cosine space**, so `similarity = 1 - distance` is a meaningful 0–1 number
+  to threshold against.
+
+Embeddings are `all-MiniLM-L6-v2` running locally via ONNX (~90MB, downloaded
+once). No API key, works offline.
+
+#### Two retrieval refinements worth knowing about
+
+**Query expansion from structured context.** "What's happening with TKT-4471?"
+contains no searchable policy text. `classify_request` resolves the ticket,
+takes its subject line ("VPN disconnects every few minutes"), and appends it to
+the retrieval query — which matches the VPN policy precisely.
+
+**Category-aware re-ranking.** "My laptop was stolen" embeds closest to the
+*hardware* policy's "Damaged, lost, or stolen equipment" section, even though
+it is plainly a security incident. Chunks whose metadata category matches the
+classifier's verdict get their ranking score multiplied by 1.15. The reported
+`similarity` stays the true cosine value — only the ordering uses the boost, so
+the numbers we threshold on remain honest.
+
+Both were found by the eval harness, not by reading the code.
+
+### Grounding guarantees
+
+1. Every drafted reply cites the policy file it used, inline as
+   `[filename.md]`.
+2. Citations record what the reply **actually drew on**, not everything
+   retrieved. Over-citing makes a citation decoration rather than evidence.
+3. `self_check` verifies every citation corresponds to a chunk that was really
+   retrieved, so a fabricated filename is caught.
+4. A missing or ungrounded citation escalates **regardless of confidence**.
+5. When nothing clears the relevance floor, the agent refuses and escalates
+   instead of answering.
+6. On escalation the draft is discarded for the requester but the gathered
+   context is kept for the human.
+
+### MCP tools (`src/mcp_server.py`, `src/tools.py`)
+
+`tools.py` is pure, typed data access over mock HR/ITSM records.
+`mcp_server.py` adds the three things any tool boundary needs:
+
+- **Auth** that fails closed — a missing token is as fatal as a wrong one, and
+  a rejected call never reaches the backend.
+- **Bounded exponential backoff**, applied *only* to `TransientToolError`.
+  A `RecordNotFoundError` is permanent; retrying it just adds latency.
+- **Explicit failure handling** — every call returns a `ToolResult` envelope
+  rather than raising. An agent that gets an exception mid-graph crashes; one
+  that gets `ToolResult(ok=False, ...)` can decide to escalate.
+
+The guarded functions are plain Python, and the MCP server registers thin
+adapters over *those same functions*. So the agent and an external MCP client
+exercise identical auth and retry code — there is no second implementation to
+drift.
+
+Run it as a real MCP server:
+
+```bash
+python -m src.mcp_server     # speaks MCP over stdio
+```
+
+Fault injection is built in: any id prefixed `FLAKY-` fails transiently twice
+then succeeds, so the retry logic is tested against a real failure rather than
+a mock.
+
+---
+
+## The evaluation harness
+
+`eval/golden.jsonl` holds 17 cases. Each has an expected category, an expected
+cited policy, and a `should_escalate` boolean. `eval/run_eval.py` runs the
+agent over all of them and scores three metrics:
+
+| Metric | Scored over | Threshold |
+|---|---|---|
+| `category_accuracy` | cases with an expected category | 90% |
+| `citation_correctness` | cases with an expected citation | 90% |
+| `escalation_correctness` | every case | 100% |
+
+**Why three separate metrics rather than one score.** They fail independently
+and have different costs. A wrong category sends a ticket to the wrong team
+(annoying). A wrong citation means a confidently wrong answer to an employee
+(bad). A missed escalation means the agent guessed where it should have
+deferred (worst). Averaging would let a good score on the cheap metric hide a
+regression in the expensive one. Escalation gets no slack at all.
+
+**Why thresholds sit below 100%.** A gate pinned to perfect turns every
+ordinary improvement into a red build; set too low it never fires. These catch
+a real regression while tolerating one borderline retrieval flip.
+
+The harness forces `HELPDESK_DETERMINISTIC=1` before importing the agent, so a
+developer's exported API key cannot change the numbers. A diff between two runs
+is always a real change.
+
+```bash
+python eval/run_eval.py           # human-readable table
+python eval/run_eval.py --json    # machine-readable
+```
+
+Current: **17/17 cases, all three metrics at 100%.**
+
+---
+
+## Testing
+
+```bash
+pytest                              # everything (172 tests)
+pytest -m "not integration"         # 157 unit tests; no Chroma, ~1s
+```
+
+| File | Covers |
+|---|---|
+| `tests/test_tools.py` | data layer, auth, retry/backoff, failure envelopes, the MCP surface |
+| `tests/test_classifier.py` | keyword scoring, confidence behaviour, ticket-derived evidence |
+| `tests/test_escalation.py` | all three routing edges, the self-check node, escalation routing |
+| `tests/test_ingest.py` | front matter, chunking, the real corpus |
+| `tests/test_graph_integration.py` | end-to-end runs against real Chroma |
+| `tests/test_llm.py` | optional model path: gating, degradation, citation verification |
+| `tests/test_eval_harness.py` | the eval's own scoring logic, and the golden dataset's validity |
+
+`tests/conftest.py` forces deterministic mode for every test, so a developer
+with `ANTHROPIC_API_KEY` exported gets identical results to CI. Backoff sleeps
+are injected, not endured.
+
+---
+
+## The optional model path
+
+The agent is fully functional with **no API key**. Set one and
+`draft_response` asks Claude to word the reply instead of using the template:
+
+```bash
+cp .env.example .env
+# add ANTHROPIC_API_KEY=sk-ant-...
+```
+
+The model name is a single constant — `MODEL_NAME` in `src/config.py`
+(`claude-haiku-5-5`, the small/cheap tier). `src/llm.py` never raises: a failed
+call returns `None` and the template drafter takes over. Citations from an LLM
+draft are parsed back out of the text and intersected with what was actually
+retrieved, so a model that invents a filename cannot smuggle it into the
+citation list.
+
+---
+
+## CI
+
+`.github/workflows/ci.yml` runs on every push and PR:
+
+1. Install dependencies (pip cache) and restore the cached embedding model
+2. `python -m src.ingest --reset` — rebuilds the index, so a malformed policy
+   document fails the build rather than a request
+3. `pytest -v`
+4. `python eval/run_eval.py` — **fails the build** if any metric drops below
+   threshold
+5. Uploads the JSON eval report as an artifact, even on failure
+
+Python is pinned to 3.11 rather than `3.x` — a CI that silently follows the
+newest interpreter will break without a code change.
+
+---
+
+## Deploying to Vercel
+
+`api/index.py` exposes the agent over HTTP using only the standard library (no
+web framework — that would be a new dependency for two routes).
+
+```bash
+GET  /   # health check, reports whether the index is present
+POST /   # {"request": "...", "requester_id": "E1001"}
+```
+
+Test it locally:
+
+```bash
+python -c "
+from http.server import HTTPServer
+from api.index import handler
+HTTPServer(('127.0.0.1', 8000), handler).serve_forever()"
+
+curl -X POST localhost:8000 -d '{"request":"How much parental leave do I get?"}'
+```
+
+### Read these caveats before deploying
+
+1. **The index must be built ahead of time.** A serverless filesystem is
+   ephemeral, so you cannot ingest at request time. Run `python -m src.ingest`
+   before deploying and ship `.chroma/` with the bundle. `.chroma/` is
+   git-ignored by default — either un-ignore it for deployment, or generate it
+   in your build step. `vercel.json` already lists it in `includeFiles`.
+   **Consequence: updating a policy requires a redeploy.**
+2. **This needs large-function support.** `chromadb` + `onnxruntime` + the
+   MiniLM model is far past the old 250MB limit. Vercel Functions support up to
+   5GB on Fluid Compute; existing projects opt in with
+   `VERCEL_SUPPORT_LARGE_FUNCTIONS=1`.
+3. **Cold starts are slow** — the ONNX model loads on the first request to each
+   instance. Fluid Compute reuses instances, so the cost is per-instance, not
+   per-request.
+4. **Set `HELPDESK_HTTP_TOKEN`** if the deployment is public. Without it the
+   endpoint is open.
+5. **`vercel.json` targets `python3.12`**, since Vercel does not offer 3.11.
+   Everything here is developed and CI-tested on 3.11; 3.12 is the one axis not
+   verified locally. Check the build log on first deploy.
+
+```bash
+vercel env add HELPDESK_API_TOKEN
+vercel env add HELPDESK_HTTP_TOKEN
+python -m src.ingest --reset && vercel deploy --prod
+```
+
+---
+
+## Project layout
+
+```
+src/
+  config.py       all tunables: model name, thresholds, taxonomy, queues
+  tools.py        typed mock HR/ITSM data; raises typed errors
+  mcp_server.py   MCP wrappers: auth, retry, ToolResult envelopes
+  ingest.py       markdown -> chunks -> embeddings -> Chroma
+  graph.py        LangGraph state, nodes, conditional edges
+  llm.py          optional Claude drafting; never raises
+  agent.py        run_agent() + CLI
+data/             8 sample policy documents (fictional "Acme Corp")
+eval/             golden.jsonl (17 cases) + run_eval.py
+tests/            172 tests
+api/index.py      serverless HTTP entrypoint
+```
+
+Two files are additions to the structure originally specified:
+`src/config.py`, so the model name and thresholds have one home rather than
+being scattered, and `src/llm.py`, to keep the optional model path out of the
+graph logic.
+
+---
+
+## Verification status
+
+What has actually been executed, and what has not.
+
+**Verified by running it**
+
+- Clean-room `pip install -r requirements.txt` into an empty venv, then
+  ingest + full test suite + eval using *only* that venv — so the
+  "one `pip install`" claim is proven, not assumed
+- `python -m src.ingest --reset` → 45 chunks
+- Retrieval relevance: 0.47–0.86 similarity in-domain, 0.07 off-domain
+  (which is what the 0.25 refusal floor was set from)
+- The MCP server as a **real server**: stdio handshake, `list_tools`,
+  `call_tool`, and auth rejection, driven by an actual MCP client
+- All graph paths, answered and escalated, via `--demo --trace`
+- 172 tests
+- Eval: 17/17, all three metrics 100%
+- The eval **gate** fails correctly: forcing an unreachable threshold exits 1
+- The HTTP endpoint: health, answered, escalated, and malformed input, over
+  live HTTP with `curl`
+
+**Not verified**
+
+- **CI has never run.** `ci.yml` parses as valid YAML and every command in it
+  has been executed locally, but the workflow itself has not run on GitHub.
+- **Never deployed to Vercel.** `vercel.json` targets `python3.12`; all
+  development and CI is on 3.11. That version gap is unexercised.
+- **The live model path has never made a real API call.** `src/llm.py` is
+  tested against a fake client covering gating, failure degradation, and
+  citation verification — but no request has gone to Anthropic.
+- **`MODEL_NAME` is unconfirmed against current docs.** Worth checking before
+  quoting it; it is a one-line change in `src/config.py`.
+
+---
+
+## Design decisions worth defending
+
+**Deterministic core, optional LLM.** The requirement that CI runs the eval
+rules out a live model call in the decision path — CI has no key, and model
+output varies run to run. Making the LLM affect only *phrasing* means the eval
+is a genuine regression test and the agent degrades gracefully when a vendor
+has a bad minute.
+
+**Exceptions in the data layer, values at the tool boundary.** `tools.py`
+raises typed exceptions because the retry wrapper's correctness depends on
+distinguishing "permanent" from "retryable". `mcp_server.py` converts them to
+`ToolResult` values because a graph node should be able to handle a dead
+backend by escalating, not by crashing.
+
+**A frozen `REFERENCE_DATE`.** All tenure and age arithmetic is relative to a
+fixed date. A golden dataset whose expected answers silently change overnight
+is worse than no dataset.
+
+**Escalation is a destination, not a flag.** `escalate_to_human` produces a
+routed, reasoned handoff carrying the context already gathered. "I escalated"
+is useless to an ops team that then has to re-derive what the agent knew. The
+reason is ordered most-specific-first, so a request naming a non-existent
+ticket is reported as missing data rather than as "unclear" — it is precise and
+unanswerable, not confusing.
+
+---
+
+## Credits
+
+Written from scratch for this project; not derived from an existing template or
+tutorial. The structure follows the ordinary conventions of the libraries used
+— the node/edge/typed-state shape is LangGraph's documented pattern, and the
+MCP server follows the `MCPServer` decorator style from the official Python
+SDK (`mcp` 2.x, where `FastMCP` was renamed `MCPServer`).
+
+Policy documents are fictional and describe a made-up company ("Acme Corp").
+They are written to exercise retrieval — overlapping topics, cross-references,
+and deliberate precedence conflicts — not to model any real employer's policy.
