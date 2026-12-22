@@ -1,5 +1,8 @@
 # Enterprise Helpdesk Workflow Agent
 
+[![CI](https://github.com/f20221354/enterprise-helpdesk-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/f20221354/enterprise-helpdesk-agent/actions/workflows/ci.yml)
+[![Python 3.11](https://img.shields.io/badge/python-3.11-blue.svg)](https://www.python.org/downloads/)
+
 An agentic workflow that triages an incoming IT/HR request, retrieves the
 relevant company policy from a vector store, drafts a **grounded, cited**
 reply, verifies its own work, and **escalates to a human** when it is not
@@ -383,11 +386,14 @@ What has actually been executed, and what has not.
 - The eval **gate** fails correctly: forcing an unreachable threshold exits 1
 - The HTTP endpoint: health, answered, escalated, and malformed input, over
   live HTTP with `curl`
+- **CI, green on GitHub Actions** (run #1, 57s, Ubuntu + Python 3.11): ingest
+  → 45 chunks, 172 tests passed, eval 17/17 at 100%. The uploaded
+  `eval-results.json` artifact was downloaded and parsed to confirm it is
+  valid JSON, and the `tokenizers<1.0` pin held under a fresh Linux
+  dependency resolution
 
 **Not verified**
 
-- **CI has never run.** `ci.yml` parses as valid YAML and every command in it
-  has been executed locally, but the workflow itself has not run on GitHub.
 - **Never deployed to Vercel.** `vercel.json` targets `python3.12`; all
   development and CI is on 3.11. That version gap is unexercised.
 - **The live model path has never made a real API call.** `src/llm.py` is
