@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/f20221354/enterprise-helpdesk-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/f20221354/enterprise-helpdesk-agent/actions/workflows/ci.yml)
 [![Python 3.11](https://img.shields.io/badge/python-3.11-blue.svg)](https://www.python.org/downloads/)
+[![Live demo](https://img.shields.io/badge/live%20demo-online-brightgreen.svg)](https://enterprise-helpdesk-agent.vercel.app)
 
 An agentic workflow that triages an incoming IT/HR request, retrieves the
 relevant company policy from a vector store, drafts a **grounded, cited**
@@ -10,6 +11,17 @@ confident enough to answer.
 
 Built with LangGraph, Chroma, and MCP. Runs end to end on a laptop with one
 `pip install` and no API key.
+
+### ▶ Try it: <https://enterprise-helpdesk-agent.vercel.app>
+
+The live page runs the real agent — not a recording. Each answer shows the
+policy file it cited, the chunks retrieved with their similarity scores, and
+the full execution trace. Two of the five example requests escalate instead
+of answering, for two different reasons; that is the part worth looking at.
+
+No key is needed to use it: anonymous requests run the deterministic drafter,
+so every decision the agent makes — classification, retrieval, citation,
+escalation — is exercised either way.
 
 ```
                     ┌─────────────────────┐
@@ -79,6 +91,99 @@ python eval/run_eval.py    # golden-dataset eval; non-zero exit on regression
 
 > **Python 3.11 is recommended.** `chromadb` and the ONNX embedding runtime do
 > not yet publish reliable wheels for 3.14.
+
+---
+
+## End to end, with one request
+
+Every number and line below is copied from a real run, not illustrative.
+
+**Input**
+
+```python
+run_agent("My VPN client says the certificate expired and I cannot connect",
+          requester_id="E1001")
+```
+
+**1. `classify_request`** — weighted keyword scoring, no model call
+
+```
+it_access: 4.0   (certificate 1.5, vpn 1.5, connect 1.0)
+-> it_access, share=1.00, confidence=1.00
+```
+
+Scoring is a share of total evidence, not a raw count, so "confident" means
+*one category dominated*, not *many words matched*. A request scoring 2.0 for
+two categories is deliberately less confident than one scoring 2.0 for one.
+The node also resolves any `TKT-` or `E####` id in the text, which both
+supplies a category prior and surfaces broken references early.
+
+**2. `retrieve_policy`** — Chroma, 384-dim MiniLM embeddings, cosine
+
+```
+vpn_and_remote_access.md | Connection problems    | 0.627
+vpn_and_remote_access.md | Requesting VPN access  | 0.474
+vpn_and_remote_access.md | Personal devices       | 0.326
+vpn_and_remote_access.md | Scope                  | 0.298
+```
+
+Chunks whose metadata category matches the classifier are re-ranked up by
+`CATEGORY_PRIOR_BOOST`, but the *reported* similarity stays the true cosine
+value — otherwise the 0.25 refusal floor would quietly drift. The same node
+calls the MCP tools, which resolve `E1001` to Priya Raman, full-time, 69
+months' tenure.
+
+**3. `draft_response`** — template, or the model when one is configured
+
+The draft is assembled from retrieved chunks only, and each sentence carries
+the file it came from. Irrelevant facts are filtered: the employee's PTO
+balance is known here but is not mentioned, because the category is not
+`hr_leave`.
+
+**4. `self_check`** — six independent checks
+
+```
+has_citations               PASS  1 citation(s)
+citations_grounded          PASS  cited == retrieved
+draft_is_substantive        PASS  819 chars
+retrieval_above_threshold   PASS  best similarity=0.6268
+category_agrees_with_policy PASS  classified=it_access top_chunk=it_access
+no_tool_failures            PASS  0 failure(s)
+-> confidence 0.757
+```
+
+`citations_grounded` is the one that matters: it intersects what the draft
+cited against what retrieval actually returned, so a fabricated filename is
+discarded rather than shown.
+
+**5. `finalise_answer`** — 0.757 clears `MIN_ANSWER_CONFIDENCE` (0.45), so the
+reply is sent, citing `vpn_and_remote_access.md`.
+
+### The same machinery refusing
+
+Escalation is not an error path bolted on; it is a conditional edge taken on
+the same evidence. Two requests, two different reasons:
+
+```
+"Can I bring my dog into the office?"
+  classify_request: no keyword evidence -> unknown
+  escalate_to_human: -> helpdesk-triage
+  reason: Could not determine the request category from the text.
+
+"What is the status of TKT-9999?"
+  classify_request: TKT-9999 could not be read
+  classify_request: no keyword evidence -> unknown
+  escalate_to_human: -> helpdesk-triage
+  reason: Referenced records could not be read: ticket TKT-9999: no ticket
+          found with id 'TKT-9999'
+```
+
+The second is the interesting one. Both end `unknown`, but the router checks
+tool failures *first*, so the reason names the broken reference rather than
+the classification — a human reading the queue needs to know the ticket does
+not exist, not that the classifier was unsure. When escalating, the API omits
+the draft entirely, so a client cannot accidentally show a reply the agent
+decided was not safe to send.
 
 ---
 
@@ -335,9 +440,14 @@ newest interpreter will break without a code change.
 web framework — that would be a new dependency for two routes).
 
 ```bash
-GET  /   # health check; reports resolved paths and whether assets are present
-POST /   # {"request": "...", "requester_id": "E1001"}
+GET  /         # browser page (Accept: text/html), else health JSON
+GET  /health   # health JSON always; reports resolved paths and asset presence
+POST /         # {"request": "...", "requester_id": "E1001"}
 ```
+
+`GET /` uses content negotiation rather than a second URL, so one link serves
+both audiences: a browser gets the page, `curl` (which sends `Accept: */*`)
+gets the health JSON.
 
 ### Deploy
 
