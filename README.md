@@ -73,7 +73,7 @@ python -m src.agent "Can I bring my dog to the office?"          # escalates
 Run the tests and the evaluation:
 
 ```bash
-pytest                     # 172 tests
+pytest                     # 194 tests
 python eval/run_eval.py    # golden-dataset eval; non-zero exit on regression
 ```
 
@@ -236,7 +236,7 @@ Current: **17/17 cases, all three metrics at 100%.**
 ## Testing
 
 ```bash
-pytest                              # everything (172 tests)
+pytest                              # everything (194 tests)
 pytest -m "not integration"         # 157 unit tests; no Chroma, ~1s
 ```
 
@@ -430,7 +430,7 @@ src/
   agent.py        run_agent() + CLI
 data/             8 sample policy documents (fictional "Acme Corp")
 eval/             golden.jsonl (17 cases) + run_eval.py
-tests/            172 tests
+tests/            194 tests
 api/index.py      serverless HTTP entrypoint
 ```
 
@@ -456,13 +456,13 @@ What has actually been executed, and what has not.
 - The MCP server as a **real server**: stdio handshake, `list_tools`,
   `call_tool`, and auth rejection, driven by an actual MCP client
 - All graph paths, answered and escalated, via `--demo --trace`
-- 172 tests
+- 194 tests, in 3.8s with no network access
 - Eval: 17/17, all three metrics 100%
 - The eval **gate** fails correctly: forcing an unreachable threshold exits 1
 - The HTTP endpoint: health, answered, escalated, and malformed input, over
   live HTTP with `curl`
 - **CI, green on GitHub Actions** (run #1, 57s, Ubuntu + Python 3.11): ingest
-  → 45 chunks, 172 tests passed, eval 17/17 at 100%. The uploaded
+  → 45 chunks, tests passed, eval 17/17 at 100%. The uploaded
   `eval-results.json` artifact was downloaded and parsed to confirm it is
   valid JSON, and the `tokenizers<1.0` pin held under a fresh Linux
   dependency resolution
@@ -472,13 +472,63 @@ What has actually been executed, and what has not.
   both escalation paths — out-of-scope, and a referenced ticket that does not
   exist. Behaviour matches local exactly. Cold start ≈ 4s.
 
+- **The live model path, against real providers.** Groq drafts and cites
+  correctly end to end, in production, through the token gate. OpenRouter
+  returns HTTP 429 on the free tier, which exercised the fallback for real
+  rather than through a mock. Both default model slugs were confirmed against
+  the providers' live `/models` endpoints.
+
+**What going live actually broke**
+
+Worth reading before trusting any test suite. The provider chain passed 184
+tests against fakes and then failed three ways on its first real request:
+
+1. Groq returned `403 / error code: 1010` to everything, including
+   `GET /models`. That is Cloudflare rejecting urllib's default
+   `Python-urllib/3.x` agent — indistinguishable from a bad key unless you
+   read the response body. Fixed by sending an ordinary `User-Agent`.
+2. Both default model slugs had been retired. `llama-3.1-8b-instant` is gone
+   from Groq entirely; the OpenRouter free Llama slug now 404s with *"This
+   model is unavailable for free."*
+3. Citation parsing was too strict for what models actually emit. See below.
+
+A fourth, found while fixing those: the autouse fixture cleared only
+`ANTHROPIC_API_KEY`, written when Anthropic was the whole chain. Once the
+chain grew, a test setting a fake `GROQ_API_KEY` left the real
+`OPENROUTER_API_KEY` in place behind it, so the chain fell through and
+"mocked" tests made live, billable calls. It now clears every key in
+`PROVIDER_KEY_ENV`, derived from config so it cannot go stale again.
+
+**A known limit of the small model**
+
+`openai/gpt-oss-20b` does not reliably follow the citation instruction —
+roughly one request in three comes back with no citation at all, and is
+escalated. That is the intended behaviour, not a defect: an uncited answer is
+an ungrounded answer. The fix that was *not* applied is attaching the
+retrieved sources automatically when the model cites nothing, which would
+manufacture a citation the model never made and reduce the grounding check to
+theatre. The honest levers are a stronger model
+(`HELPDESK_MODEL_GROQ=openai/gpt-oss-120b`) or a firmer prompt.
+
+Citation parsing itself was loosened, though, and that is a different thing.
+Sampling one prompt three times gave `[vpn_and_remote_access.md]` twice and
+`[ vpn_and_remote_access.md - Connection problems ]` once. Parsing now finds
+bracketed spans and then filenames within them, so headings and labels do not
+break it. Grounding is unaffected: the result is still intersected with what
+retrieval actually returned, so a fabricated filename is discarded one line
+later. Strictness at the parsing step never prevented hallucination — it only
+discarded real citations over formatting and escalated good answers, and an
+escalation queue full of correct answers is how reviewers learn to ignore it.
+
 **Not verified**
 
-- **The live model path has never made a real API call.** `src/llm.py` is
-  tested against a fake client covering gating, failure degradation, and
-  citation verification — but no request has gone to Anthropic.
-- **`MODEL_NAME` is unconfirmed against current docs.** Worth checking before
-  quoting it; it is a one-line change in `src/config.py`.
+- **The Anthropic leg of the chain.** It is covered by a fake client, and the
+  shared OpenAI-compatible leg is now proven live, but no request has gone to
+  Anthropic itself.
+- **Model slugs rot.** Providers retire them without notice, and a retired
+  slug fails as a 404 at request time. The chain absorbs that, but if a
+  provider is being skipped, check its live model list before suspecting the
+  key.
 
 ---
 
