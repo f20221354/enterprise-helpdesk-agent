@@ -378,6 +378,10 @@ class TestCitationParsing:
             "see [  parental_leave.md]",
             "see [parental_leave.md  ]",
             "see\n[ parental_leave.md ]\n",
+            # Observed live: the model appended the section heading.
+            "see [ parental_leave.md - Entitlement ]",
+            "see [parental_leave.md, Entitlement]",
+            "see [Source: parental_leave.md]",
         ],
     )
     def test_padding_inside_brackets_still_counts(
@@ -404,6 +408,19 @@ class TestCitationParsing:
         )
         result = draft_response(make_state(retrieved=CHUNKS, allow_llm=True))
         assert "not_a_real_policy.md" not in result["citations"]
+
+    def test_several_sources_in_one_bracket(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("HELPDESK_DETERMINISTIC", raising=False)
+        monkeypatch.setenv("GROQ_API_KEY", "y")
+        monkeypatch.setattr(
+            llm,
+            "_draft_openai_compatible",
+            lambda p, m: "see [parental_leave.md, not_a_real_policy.md]",
+        )
+        result = draft_response(make_state(retrieved=CHUNKS, allow_llm=True))
+        assert result["citations"] == ["parental_leave.md"]
 
     def test_defaults_to_allowed_when_unset(
         self, monkeypatch: pytest.MonkeyPatch
