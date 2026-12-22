@@ -18,12 +18,23 @@ from src import config, tools
 def deterministic_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     """Force the deterministic drafting path for every test.
 
-    ``autouse`` because a developer with ANTHROPIC_API_KEY exported in their
-    shell should get exactly the same test results as CI. Tests that are
-    *about* the LLM path opt back in explicitly.
+    ``autouse`` because a developer with a provider key in their shell -- or,
+    more likely, in the ``.env`` that ``src.config`` loads at import -- should
+    get exactly the same test results as CI. Tests that are *about* the LLM
+    path opt back in explicitly by setting the one key they want.
+
+    Every key in ``PROVIDER_KEY_ENV`` is cleared, not a hand-written list.
+    That list went stale once already: when the chain grew from Anthropic
+    alone to groq -> openrouter -> anthropic, this fixture still cleared only
+    ANTHROPIC_API_KEY, so a test that set GROQ_API_KEY to a fake value left
+    the *real* OPENROUTER_API_KEY in place behind it. The chain fell through
+    to it and the suite made live, billable API calls while appearing to use
+    fakes. Deriving the list from config means adding a provider cannot
+    reintroduce that.
     """
     monkeypatch.setenv("HELPDESK_DETERMINISTIC", "1")
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    for env_var in config.PROVIDER_KEY_ENV.values():
+        monkeypatch.delenv(env_var, raising=False)
 
 
 @pytest.fixture(autouse=True)

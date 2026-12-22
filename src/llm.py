@@ -32,6 +32,10 @@ logger = logging.getLogger(__name__)
 # The system prompt is the grounding contract. Every constraint here exists to
 # stop the single failure mode that matters for a helpdesk bot: answering from
 # the model's own knowledge of "typical" HR policy instead of from Acme's.
+#: Sent on every outbound model call. Generic on purpose -- it goes to a third
+#: party, so it identifies the software and nothing about its operator.
+USER_AGENT = "acme-helpdesk-agent/1.0"
+
 SYSTEM_PROMPT = """\
 You are an enterprise helpdesk assistant for Acme Corp.
 
@@ -118,6 +122,14 @@ def _draft_openai_compatible(provider: str, user_message: str) -> str | None:
         headers={
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
+            # Not optional. Groq sits behind Cloudflare, which rejects
+            # urllib's default "Python-urllib/3.x" agent with HTTP 403 and
+            # body "error code: 1010" -- a fingerprint block, not an auth
+            # failure, so it looks exactly like a bad key and is maddening to
+            # diagnose. Any ordinary agent string gets through. Deliberately
+            # generic: a user agent is sent to a third party, so it carries
+            # nothing about who is running this.
+            "User-Agent": USER_AGENT,
         },
         method="POST",
     )

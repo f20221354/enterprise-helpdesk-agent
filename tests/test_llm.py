@@ -361,6 +361,50 @@ class TestAllowLLMGate:
         result = draft_response(make_state(retrieved=CHUNKS, allow_llm=True))
         assert result["drafted_by"] == "llm"
 
+
+class TestCitationParsing:
+    """Citations must survive the formatting models actually produce.
+
+    Regression guard. A live Groq call returned "[ parental_leave.md ]" with
+    padding inside the brackets; the original pattern required none, read the
+    answer as uncited, and escalated it. The model had done nothing wrong.
+    """
+
+    @pytest.mark.parametrize(
+        "drafted",
+        [
+            "see [parental_leave.md]",
+            "see [ parental_leave.md ]",
+            "see [  parental_leave.md]",
+            "see [parental_leave.md  ]",
+            "see\n[ parental_leave.md ]\n",
+        ],
+    )
+    def test_padding_inside_brackets_still_counts(
+        self, monkeypatch: pytest.MonkeyPatch, drafted: str
+    ) -> None:
+        monkeypatch.delenv("HELPDESK_DETERMINISTIC", raising=False)
+        monkeypatch.setenv("GROQ_API_KEY", "y")
+        monkeypatch.setattr(
+            llm, "_draft_openai_compatible", lambda p, m: drafted
+        )
+        result = draft_response(make_state(retrieved=CHUNKS, allow_llm=True))
+        assert result["citations"] == ["parental_leave.md"]
+
+    def test_grounding_is_not_loosened(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Padding is forgiven; inventing a source is not."""
+        monkeypatch.delenv("HELPDESK_DETERMINISTIC", raising=False)
+        monkeypatch.setenv("GROQ_API_KEY", "y")
+        monkeypatch.setattr(
+            llm,
+            "_draft_openai_compatible",
+            lambda p, m: "see [ not_a_real_policy.md ]",
+        )
+        result = draft_response(make_state(retrieved=CHUNKS, allow_llm=True))
+        assert "not_a_real_policy.md" not in result["citations"]
+
     def test_defaults_to_allowed_when_unset(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

@@ -325,6 +325,10 @@ def route_after_classify(state: HelpdeskState) -> str:
 _TICKET_RE = re.compile(r"\bTKT-\d+\b", re.IGNORECASE)
 _EMPLOYEE_RE = re.compile(r"\bE\d{4}\b")
 
+#: A citation as it appears in a drafted reply: a policy filename in square
+#: brackets, with any amount of padding inside them.
+_CITATION_RE = re.compile(r"\[\s*([^\]\s]+\.md)\s*\]")
+
 #: Lazily-opened Chroma handle. Opening the collection loads the ONNX embedder,
 #: which is slow, so we do it on first use rather than at import time -- that
 #: keeps ``import src.graph`` fast for tests that never touch retrieval.
@@ -601,7 +605,13 @@ def draft_response(state: HelpdeskState) -> dict[str, Any]:
         )
 
     if llm_text:
-        cited = set(re.findall(r"\[([^\]\s]+\.md)\]", llm_text))
+        # Tolerate padding inside the brackets. Models reliably produce the
+        # filename but not the exact spacing -- a live Groq call emitted
+        # "[ vpn_and_remote_access.md ]", which a whitespace-intolerant
+        # pattern silently read as "no citations", escalating a perfectly
+        # well-grounded answer. The filename itself still may not contain
+        # whitespace, so this loosens formatting without loosening grounding.
+        cited = set(_CITATION_RE.findall(llm_text))
         # Intersect with reality; fall back to everything retrieved only if the
         # model cited nothing at all (self_check then judges the result).
         grounded = sorted(cited & retrieved_sources)

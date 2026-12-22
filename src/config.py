@@ -66,8 +66,13 @@ ONNX_MODEL_DIR: Final[Path | None] = (
 # this tightly constrained by retrieved context: the model is only wording an
 # answer that retrieval has already determined.
 DEFAULT_MODELS: Final[dict[str, str]] = {
-    "groq": "llama-3.1-8b-instant",
-    "openrouter": "meta-llama/llama-3.3-70b-instruct:free",
+    # Model slugs are the most perishable thing in this file: providers retire
+    # them without warning, and a retired slug fails as HTTP 404 at request
+    # time. That is survivable here -- the chain falls through to the next
+    # provider and finally to the deterministic drafter -- but check these
+    # against the provider's live /models list before blaming a key.
+    "groq": "openai/gpt-oss-20b",
+    "openrouter": "google/gemma-4-31b-it:free",
     "anthropic": "claude-haiku-5-5",
 }
 
