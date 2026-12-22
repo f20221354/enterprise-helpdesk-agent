@@ -134,6 +134,19 @@ PAGE_HTML = """<!DOCTYPE html>
     border-radius: 999px; padding: .3rem .7rem; font-size: .8rem; cursor: pointer;
   }
   .chip:hover { border-color: var(--accent); color: var(--text); }
+  .chip.demo { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .coach {
+    display: none; background: rgba(110,168,254,.1); border: 1px solid var(--accent);
+    border-radius: 10px; padding: .8rem 1rem; margin-bottom: 1rem; font-size: .92rem;
+  }
+  .coach.on { display: block; }
+  .coach b { color: var(--accent); }
+  .coach .skip {
+    float: right; background: none; border: 1px solid var(--line); color: var(--muted);
+    border-radius: 6px; padding: .15rem .55rem; font: inherit; font-size: .78rem; cursor: pointer;
+  }
+  .spot { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 8px; }
+  @media (prefers-reduced-motion: reduce) { .spot { outline-style: dashed; } }
   button.go {
     background: var(--accent); color: #0b1020; border: 0; border-radius: 8px;
     padding: .65rem 1.4rem; font: inherit; font-weight: 600; cursor: pointer;
@@ -163,7 +176,15 @@ PAGE_HTML = """<!DOCTYPE html>
     Acme Corp and its policies are fictional.
   </p>
 
-  <div class="chips" id="chips"></div>
+  <div class="coach" id="coach">
+    <button class="skip" id="skip" type="button">Skip</button>
+    <button class="skip" id="mute" type="button">&#128266; Voice on</button>
+    <span id="coachText"></span>
+  </div>
+
+  <div class="chips" id="chips">
+    <button class="chip demo" id="playDemo" type="button">&#9654; Show me how it works</button>
+  </div>
 
   <form id="form">
     <fieldset>
@@ -279,8 +300,11 @@ PAGE_HTML = """<!DOCTYPE html>
     }
   }
 
-  $("form").onsubmit = function (e) {
-    e.preventDefault();
+  // Returns a promise so the guided demo can wait for a real round trip
+  // rather than guessing at a duration. The demo drives the same code path a
+  // visitor does -- there is no separate playback mode, so what it shows
+  // cannot drift from what the site actually does.
+  function ask() {
     var btn = $("go");
     btn.disabled = true; btn.textContent = "Thinking\\u2026";
     out.textContent = "";
@@ -289,7 +313,7 @@ PAGE_HTML = """<!DOCTYPE html>
     var tok = $("token").value.trim();
     if (tok) { headers["Authorization"] = "Bearer " + tok; }
 
-    fetch("/", {
+    return fetch("/", {
       method: "POST",
       headers: headers,
       body: JSON.stringify({
@@ -309,7 +333,239 @@ PAGE_HTML = """<!DOCTYPE html>
       .finally(function () {
         btn.disabled = false; btn.textContent = "Ask the agent";
       });
+  }
+
+  $("form").onsubmit = function (e) { e.preventDefault(); ask(); };
+
+  /* ---------------------------------------------------------------------
+     Guided demo.
+
+     A live walkthrough rather than a recording: it fills the real form and
+     calls the real endpoint, so it cannot fall out of step with the code.
+     Every wait is abortable, and Skip stops it mid-step and hands the form
+     back untouched.
+  --------------------------------------------------------------------- */
+  var running = false, aborted = false;
+
+  // Each wait is a floor, not a fixed duration: a step ends when both the
+  // timer and the narration for it have finished. Without this the captions
+  // would race ahead of the voice on a fast machine and lag it on a slow
+  // one, and the timings would need retuning every time the copy changed.
+  var speechDone = Promise.resolve();
+
+  function wait(ms) {
+    var timer = new Promise(function (resolve, reject) {
+      var t = setTimeout(function () {
+        aborted ? reject(new Error("skip")) : resolve();
+      }, ms);
+      if (aborted) { clearTimeout(t); reject(new Error("skip")); }
+    });
+    return Promise.all([timer, speechDone]).then(function () {
+      if (aborted) { throw new Error("skip"); }
+    });
+  }
+
+  /* Narration via the browser's own speech synthesis. No audio file, no
+     third-party TTS: nothing to host, nothing to re-record when the copy
+     changes, and no outbound request. Speech is started from the visitor's
+     click on the play button, which is what browser autoplay policies
+     require. Everything degrades silently where the API is absent. */
+  var voiceOn = true;
+  var speech = window.speechSynthesis || null;
+  var usVoice = null;
+
+  function pickVoice() {
+    if (!speech) { return; }
+    var all = speech.getVoices() || [];
+    usVoice =
+      all.filter(function (v) { return v.lang === "en-US" && v.localService; })[0] ||
+      all.filter(function (v) { return v.lang === "en-US"; })[0] ||
+      all.filter(function (v) { return /^en[-_]US/i.test(v.lang); })[0] || null;
+  }
+  if (speech) {
+    pickVoice();
+    // Voices load asynchronously in most browsers, so the first call often
+    // returns an empty list.
+    speech.onvoiceschanged = pickVoice;
+  }
+
+  function plain(html) {
+    var d = document.createElement("div");
+    d.innerHTML = html;
+    return d.textContent || "";
+  }
+
+  function speak(html) {
+    if (!voiceOn || !speech) { speechDone = Promise.resolve(); return; }
+    speech.cancel();
+    var u = new SpeechSynthesisUtterance(plain(html));
+    u.lang = "en-US";
+    if (usVoice) { u.voice = usVoice; }
+    u.rate = 1.0;
+    // Resolve on error and on cancel too, never reject: a step must not hang
+    // because a voice failed to load or the visitor hit Skip mid-sentence.
+    speechDone = new Promise(function (resolve) {
+      u.onend = resolve;
+      u.onerror = resolve;
+      setTimeout(resolve, 20000);
+    });
+    speech.speak(u);
+  }
+
+  function say(html) {
+    $("coach").classList.add("on");
+    $("coachText").innerHTML = html;  // demo copy only; never user input
+    speak(html);
+  }
+
+  function spot(id) {
+    [].forEach.call(document.querySelectorAll(".spot"), function (n) {
+      n.classList.remove("spot");
+    });
+    if (id) { $(id).classList.add("spot"); }
+  }
+
+  // Typing is visible on purpose: it makes clear the demo is using the same
+  // box the visitor will use, rather than replaying something prepared.
+  function type(id, text) {
+    var node = $(id);
+    node.value = "";
+    var i = 0;
+    return new Promise(function (resolve, reject) {
+      (function step() {
+        if (aborted) { return reject(new Error("skip")); }
+        node.value = text.slice(0, ++i);
+        if (i >= text.length) { return resolve(); }
+        setTimeout(step, 18);
+      })();
+    });
+  }
+
+  function endDemo(msg) {
+    running = false; aborted = false;
+    if (speech) { speech.cancel(); }
+    spot(null);
+    $("playDemo").disabled = false;
+    $("playDemo").innerHTML = "\\u25b6 Show me how it works";
+    if (msg) { say(msg); } else { $("coach").classList.remove("on"); }
+  }
+
+  function runDemo() {
+    if (running) { return; }
+    running = true; aborted = false;
+    $("playDemo").disabled = true;
+    $("playDemo").innerHTML = "Playing\\u2026";
+
+    Promise.resolve()
+      .then(function () {
+        say("This agent handles <b>IT and HR helpdesk requests</b>. It finds the " +
+            "relevant company policy, answers from it, and shows you which file " +
+            "it used. Watch one request go through.");
+        return wait(3800);
+      })
+      .then(function () {
+        spot("request");
+        say("<b>Step 1.</b> Describe the problem in plain English, the way you " +
+            "would to a colleague.");
+        return wait(1600);
+      })
+      .then(function () {
+        return type("request",
+          "My VPN client says the certificate expired and I cannot connect");
+      })
+      .then(function () { return wait(900); })
+      .then(function () {
+        spot("requester");
+        say("<b>Step 2.</b> An employee ID is optional. Given one, the agent looks " +
+            "the person up in the HR and ticketing systems and uses what it finds.");
+        return wait(2200);
+      })
+      .then(function () { return type("requester", "E1001"); })
+      .then(function () { return wait(900); })
+      .then(function () {
+        spot("go");
+        say("<b>Step 3.</b> Ask. This is a real request to the live agent \\u2014 " +
+            "nothing here is pre-recorded.");
+        return wait(1800);
+      })
+      .then(function () { spot(null); return ask(); })
+      .then(function () { return wait(1200); })
+      .then(function () {
+        say("<b>Answered.</b> The badge shows the category it decided on and how " +
+            "confident it was. The reply is written only from policy text the " +
+            "agent retrieved \\u2014 it is not allowed to answer from general " +
+            "knowledge.");
+        window.scrollTo({ top: $("out").offsetTop - 20, behavior: "smooth" });
+        return wait(4800);
+      })
+      .then(function () {
+        say("<b>Cited policy</b> names the exact file the answer came from, and " +
+            "<b>retrieved chunks</b> shows the candidates with their similarity " +
+            "scores. That is the audit trail: you can check the answer against " +
+            "its source instead of trusting it.");
+        return wait(5200);
+      })
+      .then(function () {
+        say("Open <b>execution trace</b> to see every step the agent took, " +
+            "including the self-checks it ran on its own draft before sending.");
+        return wait(4200);
+      })
+      .then(function () {
+        say("Now the important part \\u2014 what happens when it <b>should not</b> " +
+            "answer.");
+        return wait(2600);
+      })
+      .then(function () {
+        window.scrollTo({ top: 0, behavior: "smooth" });
+        spot("request");
+        return type("request", "What is the status of TKT-9999?");
+      })
+      .then(function () {
+        $("requester").value = "";
+        spot(null);
+        say("That ticket does not exist. A chatbot would invent a status.");
+        return wait(2600);
+      })
+      .then(function () { return ask(); })
+      .then(function () { return wait(1200); })
+      .then(function () {
+        window.scrollTo({ top: $("out").offsetTop - 20, behavior: "smooth" });
+        say("<b>Escalated instead.</b> No reply is produced at all \\u2014 the " +
+            "agent says why and routes it to a human queue. Refusing to guess is " +
+            "the feature, not a failure.");
+        return wait(5200);
+      })
+      .then(function () {
+        spot("request");
+        endDemo("That is the whole flow. <b>Your turn</b> \\u2014 type a request " +
+                "above, or pick one of the examples. Try \\u201ccan I bring my dog " +
+                "into the office?\\u201d to see it refuse for a different reason.");
+        setTimeout(function () { spot(null); }, 2500);
+      })
+      .catch(function (e) {
+        if (e && e.message === "skip") { endDemo(null); }
+        else { endDemo("Demo stopped: " + (e && e.message)); }
+      });
+  }
+
+  $("playDemo").onclick = runDemo;
+
+  $("skip").onclick = function () {
+    if (speech) { speech.cancel(); }
+    if (running) { aborted = true; } else { $("coach").classList.remove("on"); }
   };
+
+  $("mute").onclick = function () {
+    voiceOn = !voiceOn;
+    this.innerHTML = voiceOn ? "\\u{1F50A} Voice on" : "\\u{1F507} Voice off";
+    if (!voiceOn && speech) { speech.cancel(); }
+  };
+
+  if (!speech) {
+    // No synthesis available: hide the control rather than offer a dead one.
+    $("mute").style.display = "none";
+    voiceOn = false;
+  }
 })();
 </script>
 </body>
