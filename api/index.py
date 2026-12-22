@@ -135,9 +135,21 @@ PAGE_HTML = """<!DOCTYPE html>
   }
   .chip:hover { border-color: var(--accent); color: var(--text); }
   .chip.demo { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .demo-video { margin: 0 0 1.5rem; }
+  .demo-video video {
+    width: 100%; display: block; border: 1px solid var(--line);
+    border-radius: 10px; background: #000;
+  }
+  .demo-video figcaption { color: var(--muted); font-size: .82rem; margin-top: .5rem; }
+  .demo-video figcaption b { color: var(--accent); font-weight: 600; }
   .coach {
     display: none; background: rgba(110,168,254,.1); border: 1px solid var(--accent);
     border-radius: 10px; padding: .8rem 1rem; margin-bottom: 1rem; font-size: .92rem;
+    /* Sticky so the narration stays on screen once the page scrolls to the
+       result. Without it the caption explaining the citation is above the
+       fold exactly when the citation appears below it. */
+    position: sticky; top: .5rem; z-index: 5;
+    backdrop-filter: blur(6px); background-color: rgba(23,26,33,.94);
   }
   .coach.on { display: block; }
   .coach b { color: var(--accent); }
@@ -175,6 +187,20 @@ PAGE_HTML = """<!DOCTYPE html>
     a human when it is not confident enough to answer.
     Acme Corp and its policies are fictional.
   </p>
+
+  <figure class="demo-video">
+    <video controls preload="none" playsinline poster="/demo-poster.jpg" width="100%">
+      <source src="/demo.mp4" type="video/mp4">
+      Your browser cannot play this video. Use the
+      &ldquo;Show me how it works&rdquo; button below instead.
+    </video>
+    <figcaption>
+      48-second walkthrough. It is a recording of this page, made by driving
+      it in a real browser &mdash; or press
+      <b>&#9654; Show me how it works</b> below to watch it run live, with
+      narration.
+    </figcaption>
+  </figure>
 
   <div class="coach" id="coach">
     <button class="skip" id="skip" type="button">Skip</button>

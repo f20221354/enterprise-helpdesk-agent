@@ -21,3 +21,5 @@ eval/
 .env
 
 # NOTE: .chroma/ is intentionally absent from this list -- it must upload.
+tools/
+public/_raw/
