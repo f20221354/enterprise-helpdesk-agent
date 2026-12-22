@@ -36,6 +36,7 @@ def run_agent(
     request_text: str,
     requester_id: str | None = None,
     request_id: str | None = None,
+    allow_llm: bool = True,
 ) -> HelpdeskState:
     """Run one helpdesk request end to end.
 
@@ -45,6 +46,10 @@ def run_agent(
             it lets the agent look up entitlements and answer "how many days do
             I have left" with a real number instead of only the general rule.
         request_id: Correlation id. Generated when omitted.
+        allow_llm: Whether this request may use a real model. The public
+            deployment passes ``False`` for unauthenticated callers, so a
+            shared demo link costs nothing while an authenticated request
+            still gets a model-written reply.
 
     Returns:
         The final :class:`~src.graph.HelpdeskState`, including ``status``
@@ -55,6 +60,7 @@ def run_agent(
         "request_id": request_id or f"REQ-{uuid.uuid4().hex[:8].upper()}",
         "requester_id": requester_id,
         "request_text": request_text,
+        "allow_llm": allow_llm,
         "trace": [],
     }
     return get_app().invoke(initial)

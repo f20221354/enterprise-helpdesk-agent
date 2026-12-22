@@ -259,19 +259,54 @@ are injected, not endured.
 ## The optional model path
 
 The agent is fully functional with **no API key**. Set one and
-`draft_response` asks Claude to word the reply instead of using the template:
+`draft_response` asks a model to word the reply instead of using the template.
+
+### A provider chain, because free tiers run out
+
+Providers are tried **in order**; the first one holding a key is used. If it
+fails — rate limit, exhausted quota, outage — the next is tried. If all fail,
+the deterministic drafter takes over. Three levels of degradation, so a
+request never fails because of a model.
+
+```
+groq  ->  openrouter  ->  anthropic  ->  deterministic template
+```
 
 ```bash
 cp .env.example .env
-# add ANTHROPIC_API_KEY=sk-ant-...
+# GROQ_API_KEY=gsk_...          primary
+# OPENROUTER_API_KEY=sk-or-...  used when Groq's quota is gone
 ```
 
-The model name is a single constant — `MODEL_NAME` in `src/config.py`
-(`claude-haiku-5-5`, the small/cheap tier). `src/llm.py` never raises: a failed
-call returns `None` and the template drafter takes over. Citations from an LLM
-draft are parsed back out of the text and intersected with what was actually
-retrieved, so a model that invents a filename cannot smuggle it into the
-citation list.
+Models live in one table, `DEFAULT_MODELS` in `src/config.py` — one line per
+provider, all small/cheap tiers. Override per provider with
+`HELPDESK_MODEL_GROQ`; the blanket `HELPDESK_MODEL` applies to all of them,
+which only makes sense with a single-provider chain (a Groq model name means
+nothing to OpenRouter).
+
+Groq and OpenRouter both speak the OpenAI chat-completions dialect, so they
+share one client written against `urllib` — **no new dependency**. Anthropic
+keeps its own SDK. `src/llm.py` never raises: every failure returns `None` and
+the caller falls back.
+
+Citations from a model draft are parsed back out of the text and intersected
+with what was actually retrieved, so a model that invents a filename cannot
+get it into the citation list.
+
+### Gating the model on a public deployment
+
+The deployed URL is open so it can be shared. If the model ran for everyone,
+a shared link would be an open invitation to drain an API quota. So the token
+gates the **model**, not the endpoint:
+
+| Caller | Gets |
+|---|---|
+| Anyone | The full agent — graph, RAG, citations, escalation — drafted deterministically. Costs only compute. |
+| `Authorization: Bearer $HELPDESK_HTTP_TOKEN` | The same, with the reply written by a model. |
+
+This is threaded through as `allow_llm` on the graph state rather than read
+from the environment inside the node, because the decision is **per request**
+and mutating `os.environ` per request is not safe under concurrency.
 
 ---
 

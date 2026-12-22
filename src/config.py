@@ -5,8 +5,8 @@ Design decision
 Every tunable lives here rather than being scattered across modules. There are
 two reasons, and both come up in code review:
 
-1. The model name is a *single constant* (``MODEL_NAME``). Swapping models is a
-   one-line change, not a grep-and-replace.
+1. The models live in a *single table* (``DEFAULT_MODELS``), one line per
+   provider. Swapping models is a one-line change, not a grep-and-replace.
 2. The confidence thresholds that decide "answer" vs. "escalate" are policy,
    not logic. Keeping them in one place means you can tune the agent's
    risk appetite without touching the graph.
@@ -61,14 +61,85 @@ ONNX_MODEL_DIR: Final[Path | None] = (
 # ---------------------------------------------------------------------------
 # Model configuration
 # ---------------------------------------------------------------------------
-# THE single model constant. Change this one line to swap models.
-# Haiku is the small/cheap tier of the Claude 5 family -- the right default for
-# a drafting task that is heavily constrained by retrieved context.
-MODEL_NAME: Final[str] = os.environ.get("HELPDESK_MODEL", "claude-haiku-5-5")
+# THE model table. One line per provider -- change a value here to swap models.
+# Every default is the small/cheap tier, which is the right choice for a task
+# this tightly constrained by retrieved context: the model is only wording an
+# answer that retrieval has already determined.
+DEFAULT_MODELS: Final[dict[str, str]] = {
+    "groq": "llama-3.1-8b-instant",
+    "openrouter": "meta-llama/llama-3.3-70b-instruct:free",
+    "anthropic": "claude-haiku-5-5",
+}
+
+#: Which environment variable holds each provider's key. A provider with no
+#: key is simply skipped, which is what makes the chain below self-configuring.
+PROVIDER_KEY_ENV: Final[dict[str, str]] = {
+    "groq": "GROQ_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+}
+
+#: Groq and OpenRouter both speak the OpenAI chat-completions dialect, which is
+#: why supporting them needs no SDK at all -- src/llm.py posts to these with
+#: urllib. Anthropic has its own SDK and is handled separately.
+PROVIDER_CHAT_URLS: Final[dict[str, str]] = {
+    "groq": "https://api.groq.com/openai/v1/chat/completions",
+    "openrouter": "https://openrouter.ai/api/v1/chat/completions",
+}
+
+#: Order in which providers are tried. The first one holding a key wins; if it
+#: fails for any reason -- rate limit, exhausted free quota, outage -- the next
+#: is tried, and if all of them fail the deterministic drafter takes over.
+#: Override with HELPDESK_LLM_PROVIDERS="openrouter,groq".
+DEFAULT_PROVIDER_ORDER: Final[tuple[str, ...]] = ("groq", "openrouter", "anthropic")
+
+
+def llm_providers() -> list[str]:
+    """The ordered provider chain to attempt, resolved at call time.
+
+    Only providers whose key is actually present are returned, so a half-set
+    environment degrades to whatever is usable rather than failing. Resolved
+    per call (not at import) so tests can change the environment freely.
+    """
+    if os.environ.get("HELPDESK_DETERMINISTIC") == "1":
+        return []
+
+    configured = os.environ.get("HELPDESK_LLM_PROVIDERS")
+    order = (
+        [p.strip() for p in configured.split(",") if p.strip()]
+        if configured
+        else list(DEFAULT_PROVIDER_ORDER)
+    )
+
+    return [
+        provider
+        for provider in order
+        if provider in PROVIDER_KEY_ENV
+        and os.environ.get(PROVIDER_KEY_ENV[provider])
+    ]
+
+
+def model_for(provider: str) -> str:
+    """The model to use for one provider.
+
+    ``HELPDESK_MODEL`` overrides every provider, which is handy for a one-off
+    experiment but wrong once the chain has more than one member -- a Groq
+    model name is meaningless to OpenRouter. Per-provider overrides
+    (``HELPDESK_MODEL_GROQ``) exist for that reason and take precedence.
+    """
+    specific = os.environ.get(f"HELPDESK_MODEL_{provider.upper()}")
+    if specific:
+        return specific
+    return os.environ.get("HELPDESK_MODEL") or DEFAULT_MODELS.get(provider, "")
 
 # Cap the drafted reply. Grounded helpdesk replies are short by nature; a low
 # cap is also a cheap guard against the model rambling past its evidence.
 MODEL_MAX_TOKENS: Final[int] = 600
+
+# Per-provider request timeout. Deliberately short: this is a fallback chain,
+# and a provider that is hanging is a provider we should give up on so the
+# next one (or the deterministic drafter) can answer within the request budget.
+LLM_TIMEOUT_SECONDS: Final[float] = 20.0
 
 # The LLM path is strictly optional. With no key the agent uses a deterministic
 # template drafter, which is why tests and the eval harness need no secrets.
@@ -80,14 +151,12 @@ FORCE_DETERMINISTIC: Final[bool] = os.environ.get("HELPDESK_DETERMINISTIC") == "
 
 
 def llm_enabled() -> bool:
-    """True when the agent should call the real model.
+    """True when at least one provider in the chain is usable.
 
     Checked at call time (not import time) so tests can monkeypatch the
     environment without having to reload the module.
     """
-    if os.environ.get("HELPDESK_DETERMINISTIC") == "1":
-        return False
-    return bool(os.environ.get("ANTHROPIC_API_KEY"))
+    return bool(llm_providers())
 
 
 # ---------------------------------------------------------------------------

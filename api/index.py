@@ -191,8 +191,8 @@ class handler(BaseHTTPRequestHandler):  # noqa: N801 -- Vercel requires this nam
             {
                 "service": "acme-helpdesk-agent",
                 "status": "ok",
-                "model": config.MODEL_NAME,
-                "llm_enabled": config.llm_enabled(),
+                "llm_providers": config.llm_providers() or ["(none - deterministic)"],
+                "llm_requires_token": bool(HTTP_TOKEN),
                 "index_path": str(index_dir),
                 "index_present": index_dir.exists(),
                 "onnx_model_dir": str(onnx_dir) if onnx_dir else "(chroma default)",
@@ -202,9 +202,19 @@ class handler(BaseHTTPRequestHandler):  # noqa: N801 -- Vercel requires this nam
         )
 
     def do_POST(self) -> None:  # noqa: N802 -- stdlib naming
-        if not self._authorised():
-            self._send_json(401, {"error": "unauthorized"})
-            return
+        # NOTE: the token gates the *model*, not the endpoint.
+        #
+        # This deployment is deliberately open so the URL can be shared: an
+        # anonymous caller gets the full agent running its deterministic
+        # drafter, which exercises the graph, RAG, citations and escalation
+        # and costs nothing but compute. A caller presenting the token
+        # additionally gets a model-written reply.
+        #
+        # Rejecting anonymous callers outright would make the link
+        # unshareable; letting them spend an API quota would make it a
+        # liability. Gating the expensive part is the only option that is
+        # both shareable and safe.
+        allow_llm = self._authorised()
 
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -237,6 +247,7 @@ class handler(BaseHTTPRequestHandler):  # noqa: N801 -- Vercel requires this nam
             state = _get_run_agent()(
                 request_text,
                 requester_id=payload.get("requester_id"),
+                allow_llm=allow_llm,
             )
         except Exception:  # noqa: BLE001 -- never leak a stack trace to callers
             traceback.print_exc(file=sys.stderr)

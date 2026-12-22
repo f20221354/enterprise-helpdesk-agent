@@ -133,7 +133,7 @@ class TestLLMRequest:
     def test_uses_the_configured_model_constant(self, fake_anthropic: Any) -> None:
         client = fake_anthropic(_FakeResponse([_FakeBlock("drafted")]))
         llm.draft_with_llm("q", "HR", CHUNKS, {})
-        assert client.messages.calls[0]["model"] == config.MODEL_NAME
+        assert client.messages.calls[0]["model"] == config.model_for("anthropic")
 
     def test_sends_source_filenames_so_the_model_can_cite(
         self, fake_anthropic: Any
@@ -218,3 +218,159 @@ class TestCitationVerification:
         assert result["drafted_by"] == "template"
         assert result["citations"] == ["parental_leave.md"]
         assert "[parental_leave.md]" in result["draft"]
+
+
+# ---------------------------------------------------------------------------
+# The provider fallback chain
+# ---------------------------------------------------------------------------
+class TestProviderChain:
+    """Free tiers run out; the chain is what keeps the agent answering."""
+
+    def test_no_keys_means_no_providers(self) -> None:
+        assert config.llm_providers() == []
+        assert config.llm_enabled() is False
+
+    def test_chain_is_ordered_and_skips_missing_keys(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("HELPDESK_DETERMINISTIC", raising=False)
+        monkeypatch.setenv("OPENROUTER_API_KEY", "x")
+        # Groq has no key, so it must not appear.
+        assert config.llm_providers() == ["openrouter"]
+
+        monkeypatch.setenv("GROQ_API_KEY", "y")
+        assert config.llm_providers() == ["groq", "openrouter"]
+
+    def test_order_is_overridable(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("HELPDESK_DETERMINISTIC", raising=False)
+        monkeypatch.setenv("GROQ_API_KEY", "y")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "x")
+        monkeypatch.setenv("HELPDESK_LLM_PROVIDERS", "openrouter,groq")
+        assert config.llm_providers() == ["openrouter", "groq"]
+
+    def test_deterministic_flag_empties_the_chain(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("GROQ_API_KEY", "y")
+        monkeypatch.setenv("HELPDESK_DETERMINISTIC", "1")
+        assert config.llm_providers() == []
+
+    def test_per_provider_model_override(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A Groq model name is meaningless to OpenRouter, hence per-provider."""
+        monkeypatch.setenv("HELPDESK_MODEL_GROQ", "custom-groq-model")
+        assert config.model_for("groq") == "custom-groq-model"
+        assert config.model_for("openrouter") == config.DEFAULT_MODELS["openrouter"]
+
+    def test_falls_through_to_second_provider_on_failure(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The whole point: an exhausted Groq quota must reach OpenRouter."""
+        monkeypatch.delenv("HELPDESK_DETERMINISTIC", raising=False)
+        monkeypatch.setenv("GROQ_API_KEY", "y")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "x")
+
+        attempted: list[str] = []
+
+        def fake(provider: str, user_message: str) -> str | None:
+            attempted.append(provider)
+            if provider == "groq":
+                raise RuntimeError("429 rate limit exceeded")
+            return "drafted by the backup [parental_leave.md]"
+
+        monkeypatch.setattr(llm, "_draft_openai_compatible", fake)
+        result = llm.draft_with_llm("q", "HR", CHUNKS, {})
+
+        assert attempted == ["groq", "openrouter"]
+        assert result == "drafted by the backup [parental_leave.md]"
+
+    def test_first_success_short_circuits(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("HELPDESK_DETERMINISTIC", raising=False)
+        monkeypatch.setenv("GROQ_API_KEY", "y")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "x")
+
+        attempted: list[str] = []
+
+        def fake(provider: str, user_message: str) -> str | None:
+            attempted.append(provider)
+            return "ok"
+
+        monkeypatch.setattr(llm, "_draft_openai_compatible", fake)
+        assert llm.draft_with_llm("q", "HR", CHUNKS, {}) == "ok"
+        assert attempted == ["groq"]  # OpenRouter never touched
+
+    def test_all_providers_failing_returns_none(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Third level of degradation: the deterministic drafter."""
+        monkeypatch.delenv("HELPDESK_DETERMINISTIC", raising=False)
+        monkeypatch.setenv("GROQ_API_KEY", "y")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "x")
+
+        def fake(provider: str, user_message: str) -> str | None:
+            raise RuntimeError("down")
+
+        monkeypatch.setattr(llm, "_draft_openai_compatible", fake)
+        assert llm.draft_with_llm("q", "HR", CHUNKS, {}) is None
+
+    def test_empty_draft_moves_to_the_next_provider(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("HELPDESK_DETERMINISTIC", raising=False)
+        monkeypatch.setenv("GROQ_API_KEY", "y")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "x")
+
+        def fake(provider: str, user_message: str) -> str | None:
+            return None if provider == "groq" else "second"
+
+        monkeypatch.setattr(llm, "_draft_openai_compatible", fake)
+        assert llm.draft_with_llm("q", "HR", CHUNKS, {}) == "second"
+
+
+class TestAllowLLMGate:
+    """The public deployment gates the model per request, via state."""
+
+    def test_allow_llm_false_skips_the_model_entirely(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("HELPDESK_DETERMINISTIC", raising=False)
+        monkeypatch.setenv("GROQ_API_KEY", "y")
+
+        called = []
+        monkeypatch.setattr(
+            llm, "_draft_openai_compatible",
+            lambda p, m: called.append(p) or "should not be used",
+        )
+
+        result = draft_response(make_state(retrieved=CHUNKS, allow_llm=False))
+        assert called == []
+        assert result["drafted_by"] == "template"
+
+    def test_allow_llm_true_uses_the_model(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("HELPDESK_DETERMINISTIC", raising=False)
+        monkeypatch.setenv("GROQ_API_KEY", "y")
+        monkeypatch.setattr(
+            llm, "_draft_openai_compatible",
+            lambda p, m: "model draft [parental_leave.md]",
+        )
+        result = draft_response(make_state(retrieved=CHUNKS, allow_llm=True))
+        assert result["drafted_by"] == "llm"
+
+    def test_defaults_to_allowed_when_unset(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Local CLI use must not need to opt in."""
+        monkeypatch.delenv("HELPDESK_DETERMINISTIC", raising=False)
+        monkeypatch.setenv("GROQ_API_KEY", "y")
+        monkeypatch.setattr(
+            llm, "_draft_openai_compatible",
+            lambda p, m: "model draft [parental_leave.md]",
+        )
+        state = make_state(retrieved=CHUNKS)
+        state.pop("allow_llm", None)
+        assert draft_response(state)["drafted_by"] == "llm"

@@ -17,7 +17,11 @@ agent than one that sends a slightly stiffer reply.
 
 from __future__ import annotations
 
+import json
 import logging
+import os
+import urllib.error
+import urllib.request
 from typing import Any, Sequence
 
 from src import config
@@ -68,31 +72,14 @@ def _format_facts(facts: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def draft_with_llm(
+def _build_user_message(
     request_text: str,
     category_label: str,
     chunks: Sequence[dict[str, Any]],
     tool_facts: dict[str, Any],
-) -> str | None:
-    """Ask Claude to draft a grounded reply.
-
-    Returns:
-        The drafted reply, or ``None`` if the LLM path is disabled, the SDK is
-        missing, or the call failed for any reason. ``None`` always means
-        "fall back to the deterministic drafter".
-    """
-    if not config.llm_enabled():
-        return None
-
-    try:
-        # Imported lazily so the package is not required when running the
-        # deterministic path (and so an import error degrades, not crashes).
-        import anthropic
-    except ImportError:
-        logger.warning("anthropic SDK not installed; using deterministic drafter")
-        return None
-
-    user_message = (
+) -> str:
+    """The prompt body, identical across providers."""
+    return (
         f"Request category: {category_label}\n\n"
         f"Employee request:\n{request_text}\n\n"
         f"Known facts from internal systems:\n{_format_facts(tool_facts)}\n\n"
@@ -100,21 +87,115 @@ def draft_with_llm(
         f"Draft the reply to the employee now."
     )
 
-    try:
-        client = anthropic.Anthropic()  # reads ANTHROPIC_API_KEY from env
-        response = client.messages.create(
-            model=config.MODEL_NAME,
-            max_tokens=config.MODEL_MAX_TOKENS,
-            system=SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": user_message}],
-        )
-    except Exception as exc:  # noqa: BLE001 -- degrade on *any* vendor failure
-        logger.warning("model call failed (%s); using deterministic drafter", exc)
-        return None
+
+def _draft_openai_compatible(provider: str, user_message: str) -> str | None:
+    """Draft via an OpenAI-style ``/chat/completions`` endpoint.
+
+    Serves both Groq and OpenRouter, which speak the same dialect. Written
+    against ``urllib`` from the standard library rather than pulling in an SDK:
+    this is one POST with a JSON body, and the function bundle is already
+    large enough that a dependency earning its place matters.
+
+    Raises on failure -- the caller decides whether to try the next provider.
+    """
+    url = config.PROVIDER_CHAT_URLS[provider]
+    api_key = os.environ[config.PROVIDER_KEY_ENV[provider]]
+
+    payload = json.dumps(
+        {
+            "model": config.model_for(provider),
+            "max_tokens": config.MODEL_MAX_TOKENS,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user_message},
+            ],
+        }
+    ).encode("utf-8")
+
+    request = urllib.request.Request(
+        url,
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+
+    with urllib.request.urlopen(request, timeout=config.LLM_TIMEOUT_SECONDS) as response:
+        body = json.loads(response.read().decode("utf-8"))
+
+    choices = body.get("choices") or []
+    if not choices:
+        raise ValueError(f"{provider} returned no choices")
+
+    return (choices[0].get("message", {}).get("content") or "").strip() or None
+
+
+def _draft_anthropic(user_message: str) -> str | None:
+    """Draft via Anthropic's SDK. Raises on failure."""
+    import anthropic  # lazy: not needed unless this provider is actually used
+
+    client = anthropic.Anthropic()  # reads ANTHROPIC_API_KEY from env
+    response = client.messages.create(
+        model=config.model_for("anthropic"),
+        max_tokens=config.MODEL_MAX_TOKENS,
+        system=SYSTEM_PROMPT,
+        messages=[{"role": "user", "content": user_message}],
+    )
 
     # Concatenate text blocks; a text-only response is normally a single block.
-    text = "".join(
+    return "".join(
         block.text for block in response.content if getattr(block, "type", "") == "text"
-    ).strip()
+    ).strip() or None
 
-    return text or None
+
+def draft_with_llm(
+    request_text: str,
+    category_label: str,
+    chunks: Sequence[dict[str, Any]],
+    tool_facts: dict[str, Any],
+) -> str | None:
+    """Draft a grounded reply, trying each configured provider in turn.
+
+    The chain exists because free tiers run out. When the first provider
+    returns a rate-limit or quota error, the next one is tried; when every
+    provider fails, the result is ``None`` and the deterministic drafter takes
+    over. So the agent has three levels of degradation and never fails a
+    request because of a model: preferred provider, backup provider, template.
+
+    Returns:
+        The drafted reply, or ``None`` meaning "fall back to the deterministic
+        drafter". This function never raises.
+    """
+    providers = config.llm_providers()
+    if not providers:
+        return None
+
+    user_message = _build_user_message(
+        request_text, category_label, chunks, tool_facts
+    )
+
+    for provider in providers:
+        try:
+            if provider in config.PROVIDER_CHAT_URLS:
+                text = _draft_openai_compatible(provider, user_message)
+            elif provider == "anthropic":
+                text = _draft_anthropic(user_message)
+            else:
+                logger.warning("unknown provider %r; skipping", provider)
+                continue
+
+            if text:
+                logger.info("drafted by %s", provider)
+                return text
+
+            logger.warning("%s returned an empty draft; trying next", provider)
+
+        except Exception as exc:  # noqa: BLE001 -- any failure means "next"
+            # Deliberately broad: a quota error, a 500, a DNS failure and a
+            # malformed response should all have the same consequence.
+            logger.warning("%s failed (%s); trying next provider", provider, exc)
+
+    logger.warning("every provider failed; using deterministic drafter")
+    return None

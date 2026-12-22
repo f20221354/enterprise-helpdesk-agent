@@ -75,6 +75,13 @@ class HelpdeskState(TypedDict, total=False):
     requester_id: str | None
     request_text: str
 
+    #: Whether this request may use the real model. Passed through state
+    #: rather than read from the environment inside the node, because the
+    #: public deployment decides it *per request* (a caller holding the token
+    #: gets the model; everyone else gets the deterministic drafter), and
+    #: mutating os.environ per request is not safe under concurrency.
+    allow_llm: bool
+
     # --- classify_request ---
     category: str
     category_confidence: float
@@ -584,12 +591,14 @@ def draft_response(state: HelpdeskState) -> dict[str, Any]:
     retrieved = state["retrieved"]
     retrieved_sources = {chunk["source"] for chunk in retrieved}
 
-    llm_text = llm.draft_with_llm(
-        request_text=state["request_text"],
-        category_label=config.CATEGORY_LABELS.get(state["category"], "General"),
-        chunks=retrieved,
-        tool_facts=state.get("tool_facts", {}),
-    )
+    llm_text = None
+    if state.get("allow_llm", True):
+        llm_text = llm.draft_with_llm(
+            request_text=state["request_text"],
+            category_label=config.CATEGORY_LABELS.get(state["category"], "General"),
+            chunks=retrieved,
+            tool_facts=state.get("tool_facts", {}),
+        )
 
     if llm_text:
         cited = set(re.findall(r"\[([^\]\s]+\.md)\]", llm_text))
@@ -601,7 +610,7 @@ def draft_response(state: HelpdeskState) -> dict[str, Any]:
             "citations": grounded,
             "drafted_by": "llm",
             "trace": [
-                f"draft_response: drafted by {config.MODEL_NAME}, "
+                f"draft_response: drafted by model, "
                 f"{len(grounded)}/{len(cited)} citation(s) verified"
             ],
         }
