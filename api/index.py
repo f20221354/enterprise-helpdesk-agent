@@ -422,9 +422,16 @@ class handler(BaseHTTPRequestHandler):  # noqa: N801 -- Vercel requires this nam
         and escalate every single request, which is a confusing way to
         discover a build problem.
         """
+        # NOTE: do not compare against "/" here. vercel.json rewrites every
+        # path to /api/index, so that is what this handler actually sees in
+        # production -- a check for "/" passes locally and silently serves
+        # JSON to browsers once deployed, which is exactly what happened.
+        # Health is matched explicitly instead, and anything else asking for
+        # HTML gets the page.
         path = self.path.split("?", 1)[0].rstrip("/") or "/"
+        wants_health = path.endswith("/health")
 
-        if path == "/" and self._wants_html():
+        if not wants_health and self._wants_html():
             self._send_html(200, PAGE_HTML)
             return
 
