@@ -43,6 +43,20 @@ CHROMA_DIR: Final[Path] = Path(
 )
 COLLECTION_NAME: Final[str] = "helpdesk_policies"
 
+# Where Chroma caches the downloaded ONNX embedding model.
+#
+# Chroma hardcodes this to ``Path.home()/.cache/chroma/onnx_models``, which
+# breaks on a serverless host where $HOME is read-only: the first embed call
+# either raises a permission error or silently re-downloads 86MB. Pointing it
+# at a writable directory (e.g. /tmp, the only writable path on Vercel) means
+# the model is fetched once per instance and reused. Leave unset to keep
+# Chroma's default, which is correct on a laptop.
+ONNX_MODEL_DIR: Final[Path | None] = (
+    Path(os.environ["HELPDESK_ONNX_MODEL_DIR"])
+    if os.environ.get("HELPDESK_ONNX_MODEL_DIR")
+    else None
+)
+
 
 # ---------------------------------------------------------------------------
 # Model configuration

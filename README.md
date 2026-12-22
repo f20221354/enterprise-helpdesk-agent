@@ -294,53 +294,88 @@ newest interpreter will break without a code change.
 
 ## Deploying to Vercel
 
+**Live:** https://enterprise-helpdesk-agent.vercel.app
+
 `api/index.py` exposes the agent over HTTP using only the standard library (no
 web framework — that would be a new dependency for two routes).
 
 ```bash
-GET  /   # health check, reports whether the index is present
+GET  /   # health check; reports resolved paths and whether assets are present
 POST /   # {"request": "...", "requester_id": "E1001"}
 ```
 
-Test it locally:
+### Deploy
 
 ```bash
-python -c "
-from http.server import HTTPServer
-from api.index import handler
-HTTPServer(('127.0.0.1', 8000), handler).serve_forever()"
+# 1. Build the index (it is git-ignored, but MUST ship with the deployment)
+python -m src.ingest --reset
 
-curl -X POST localhost:8000 -d '{"request":"How much parental leave do I get?"}'
+# 2. Stage the embedding model into the bundle (see "The /tmp problem" below)
+mkdir -p vendor/onnx_models/all-MiniLM-L6-v2
+cp -r ~/.cache/chroma/onnx_models/all-MiniLM-L6-v2/onnx \
+      vendor/onnx_models/all-MiniLM-L6-v2/
+
+# 3. Ship it
+vercel deploy --prod
 ```
 
-### Read these caveats before deploying
+Required production environment variables:
 
-1. **The index must be built ahead of time.** A serverless filesystem is
-   ephemeral, so you cannot ingest at request time. Run `python -m src.ingest`
-   before deploying and ship `.chroma/` with the bundle. `.chroma/` is
-   git-ignored by default — either un-ignore it for deployment, or generate it
-   in your build step. `vercel.json` already lists it in `includeFiles`.
-   **Consequence: updating a policy requires a redeploy.**
-2. **This needs large-function support.** `chromadb` + `onnxruntime` + the
-   MiniLM model is far past the old 250MB limit. Vercel Functions support up to
-   5GB on Fluid Compute; existing projects opt in with
-   `VERCEL_SUPPORT_LARGE_FUNCTIONS=1`.
-3. **Cold starts are slow** — the ONNX model loads on the first request to each
-   instance. Fluid Compute reuses instances, so the cost is per-instance, not
-   per-request.
-4. **Set `HELPDESK_HTTP_TOKEN`** if the deployment is public. Without it the
-   endpoint is open.
-5. **`vercel.json` targets `python3.12`**, since Vercel does not offer 3.11.
-   Everything here is developed and CI-tested on 3.11; 3.12 is the one axis not
-   verified locally. Check the build log on first deploy.
+| Variable | Value | Why |
+|---|---|---|
+| `HELPDESK_ONNX_MODEL_DIR` | `/var/task/vendor/onnx_models` | Point Chroma at the bundled model instead of `$HOME` |
+| `VERCEL_SUPPORT_LARGE_FUNCTIONS` | `1` | Dependencies are ~567MB, far past the 250MB default |
 
-```bash
-vercel env add HELPDESK_API_TOKEN
-vercel env add HELPDESK_HTTP_TOKEN
-python -m src.ingest --reset && vercel deploy --prod
-```
+### Three things that actually broke, and why
 
----
+These are the interesting part. None were obvious from the docs.
+
+**1. Chroma needs a writable database, even to read.**
+`PersistentClient` opens SQLite read-write regardless of workload — it writes
+WAL files and runs migrations on connect. The deployment bundle at
+`/var/task` is read-only, so pointing Chroma at the shipped index failed with
+`(code: 8) attempt to write a readonly database`. The fix is in
+`api/index.py`: copy the index to `/tmp` once per instance, before any `src`
+import. It lives at the serverless boundary deliberately — nothing in `src/`
+knows about it, and local behaviour is unchanged.
+
+**2. `/tmp` is not as empty as you think.**
+The obvious fix for the model was to let Chroma download it to `/tmp`, the one
+writable path. That failed with `OSError: [Errno 28] No space left on device`
+— because Vercel also unpacks *dependencies* into `/tmp/_vc_deps`, and 567MB
+of chromadb + onnxruntime + kubernetes leaves nowhere near the ~165MB the
+model needs (79MB archive plus 86MB extracted). So the model is vendored into
+the read-only bundle instead. Reading from `/var/task` is fine; Chroma skips
+the download entirely when the files are already present.
+
+**3. Chroma hardcodes the model path to `Path.home()`.**
+There is no setting for it. `src/ingest.py` patches the class attribute
+`ONNXMiniLM_L6_V2.DOWNLOAD_PATH`, guarded by a `hasattr` check so an upstream
+rename fails loudly instead of silently reverting to a read-only path. It must
+be the *class*: `DefaultEmbeddingFunction` is a lazy proxy that builds its own
+instance internally, so an instance-level override is never seen.
+
+### Other caveats
+
+- **The model is not in git.** `model.onnx` is 86MB; committing it would bloat
+  every clone and sit near GitHub's 100MB per-file limit. It is git-ignored and
+  vercel-*included*, so it uploads from your working copy. Step 2 above is
+  therefore required before a deploy from a fresh clone.
+- **`.vercelignore` exists and is load-bearing.** When present, Vercel uses it
+  *instead of* `.gitignore`. That is the only reason the git-ignored `.chroma/`
+  index ships at all.
+- **Updating a policy requires a redeploy**, since the index is built ahead of
+  time. That is the honest trade for not running a database.
+- **Memory is capped at 2048MB** on the Hobby plan; `vercel.json` requests
+  exactly that. Asking for 3008 fails the deploy outright.
+- **Python 3.12 in production, 3.11 locally and in CI.** Vercel does not offer
+  3.11. The only resolution difference observed was numpy (2.5.5 vs 2.4.6).
+- **Auto-deploy on push is not wired up.** The Vercel account and the GitHub
+  repo owner are different accounts, so `vercel link` could not connect them.
+  Deploys are CLI-only (`vercel deploy --prod`).
+- **The deployment is behind Vercel Authentication.** Use
+  `vercel curl <url>` to reach it, or disable Deployment Protection in project
+  settings to make it publicly viewable.
 
 ## Project layout
 
@@ -392,10 +427,13 @@ What has actually been executed, and what has not.
   valid JSON, and the `tokenizers<1.0` pin held under a fresh Linux
   dependency resolution
 
+- **Deployed to Vercel and exercised in production** on Python 3.12: health
+  check, an answered request (cited, with MCP-resolved employee data), and
+  both escalation paths — out-of-scope, and a referenced ticket that does not
+  exist. Behaviour matches local exactly. Cold start ≈ 4s.
+
 **Not verified**
 
-- **Never deployed to Vercel.** `vercel.json` targets `python3.12`; all
-  development and CI is on 3.11. That version gap is unexercised.
 - **The live model path has never made a real API call.** `src/llm.py` is
   tested against a fake client covering gating, failure degradation, and
   citation verification — but no request has gone to Anthropic.

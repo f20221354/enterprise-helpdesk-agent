@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import traceback
 from http.server import BaseHTTPRequestHandler
@@ -38,6 +39,48 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+
+#: The only writable directory in a Vercel function. Everything the runtime
+#: needs to write has to live under here.
+WRITABLE_ROOT = Path(os.environ.get("HELPDESK_WRITABLE_ROOT", "/tmp"))
+
+
+def _prepare_writable_index() -> None:
+    """Copy the bundled Chroma index somewhere writable, once per instance.
+
+    Why this is necessary, and why it is *here* rather than in ``src/``:
+
+    Chroma's ``PersistentClient`` opens its SQLite database read-write even
+    when every query is a read -- it writes WAL files and runs migrations on
+    connect. The deployment bundle (``/var/task``) is read-only, so pointing
+    Chroma at the shipped index fails with "attempt to write a readonly
+    database". Copying the index to /tmp first is the fix.
+
+    The copy is cheap (the index is well under a megabyte) and happens once
+    per instance, not per request, because module import is amortised across
+    every request that instance serves.
+
+    This is a deployment concern, not an agent concern, so it lives at the
+    serverless boundary. Nothing in ``src/`` knows or cares; locally the
+    index is simply used where it sits.
+    """
+    bundled = REPO_ROOT / ".chroma"
+    working = WRITABLE_ROOT / "chroma"
+
+    # Only copy when there is a bundled index and we have not already copied
+    # it on this instance.
+    if bundled.exists() and not working.exists():
+        shutil.copytree(bundled, working)
+
+    if working.exists():
+        # src.config reads this at import time, so it must be set before any
+        # `from src import ...` runs. All such imports below are deliberately
+        # deferred into functions for exactly this reason.
+        os.environ["HELPDESK_CHROMA_DIR"] = str(working)
+
+
+# Runs at module import: once per instance, before any src import.
+_prepare_writable_index()
 
 #: Cap on request body size. The agent takes a short help request; anything
 #: larger is a mistake or an attack, and reading it would just waste memory.
@@ -132,6 +175,17 @@ class handler(BaseHTTPRequestHandler):  # noqa: N801 -- Vercel requires this nam
         from src import config
 
         index_dir = config.CHROMA_DIR
+
+        # Report where the embedding model is expected and whether it is
+        # actually there. Both of this deployment's real failures were
+        # filesystem problems (a read-only index, then a full /tmp), and
+        # neither was visible from outside -- every request just 500'd. A
+        # health check that only says "ok" is not worth having.
+        onnx_dir = config.ONNX_MODEL_DIR
+        onnx_present = False
+        if onnx_dir is not None:
+            onnx_present = (onnx_dir / "all-MiniLM-L6-v2" / "onnx" / "model.onnx").exists()
+
         self._send_json(
             200,
             {
@@ -141,6 +195,8 @@ class handler(BaseHTTPRequestHandler):  # noqa: N801 -- Vercel requires this nam
                 "llm_enabled": config.llm_enabled(),
                 "index_path": str(index_dir),
                 "index_present": index_dir.exists(),
+                "onnx_model_dir": str(onnx_dir) if onnx_dir else "(chroma default)",
+                "onnx_model_present": onnx_present,
                 "usage": "POST with {\"request\": \"...\", \"requester_id\": \"E1001\"}",
             },
         )

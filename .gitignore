@@ -25,3 +25,15 @@ venv/
 
 # Vercel
 .vercel
+.env.local
+# NB: Vercel's `link` appends a bare `.env*` here, which also swallows
+# .env.example -- the one env file that MUST stay tracked. Keep it explicit.
+!.env.example
+
+# Vendored ONNX embedding model (~86MB), staged for deployment only.
+# Deliberately NOT committed: it would bloat every clone and sits close to
+# GitHub's 100MB per-file limit. Recreate before deploying with:
+#   mkdir -p vendor/onnx_models/all-MiniLM-L6-v2
+#   cp -r ~/.cache/chroma/onnx_models/all-MiniLM-L6-v2/onnx \
+#         vendor/onnx_models/all-MiniLM-L6-v2/
+vendor/

@@ -215,12 +215,57 @@ def load_all_chunks(data_dir: Path | None = None) -> list[PolicyChunk]:
 # ---------------------------------------------------------------------------
 # Chroma
 # ---------------------------------------------------------------------------
+#: Chroma's folder name for the model it downloads. Mirrors
+#: ``ONNXMiniLM_L6_V2.MODEL_NAME``; see ``_embedding_function`` for why we
+#: need it.
+_ONNX_MODEL_NAME: str = "all-MiniLM-L6-v2"
+
+
 def _embedding_function() -> Any:
     """The local ONNX all-MiniLM-L6-v2 embedder.
 
-    Runs on CPU with no API key. The model (~90MB) is downloaded once on first
+    Runs on CPU with no API key. The model (~86MB) is downloaded once on first
     use and cached, which is why the first ingest is slower than later ones.
+
+    When ``config.ONNX_MODEL_DIR`` is set we redirect that cache. Chroma
+    computes the path from ``Path.home()`` when the class is defined and
+    exposes no setting for it, so patching the class attribute is the
+    available hook. It must be the *class*, not the instance:
+    ``DefaultEmbeddingFunction`` is a lazy proxy that constructs its own
+    ``ONNXMiniLM_L6_V2`` internally, so an instance-level override would never
+    be seen.
+
+    The attribute is verified before patching so that an upstream rename fails
+    loudly here, rather than silently falling back to a read-only path and
+    surfacing as an unexplained permission error on the first query.
     """
+    if config.ONNX_MODEL_DIR is not None:
+        from chromadb.utils.embedding_functions.onnx_mini_lm_l6_v2 import (
+            ONNXMiniLM_L6_V2,
+        )
+
+        if not hasattr(ONNXMiniLM_L6_V2, "DOWNLOAD_PATH"):
+            raise RuntimeError(
+                "chromadb's ONNXMiniLM_L6_V2 no longer exposes DOWNLOAD_PATH; "
+                "HELPDESK_ONNX_MODEL_DIR can no longer redirect the model cache."
+            )
+
+        target = config.ONNX_MODEL_DIR / _ONNX_MODEL_NAME
+
+        # The directory may be pre-populated and read-only -- that is the
+        # point of the serverless deployment, where the model ships inside the
+        # bundle so it never has to be downloaded into a /tmp that the
+        # dependencies have already filled. Only create it when it is actually
+        # missing, and let a read-only filesystem pass quietly: if the model is
+        # already there, Chroma writes nothing.
+        if not target.exists():
+            try:
+                target.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+
+        ONNXMiniLM_L6_V2.DOWNLOAD_PATH = str(target)
+
     return embedding_functions.DefaultEmbeddingFunction()
 
 

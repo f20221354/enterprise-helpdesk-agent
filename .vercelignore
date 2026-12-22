@@ -1,0 +1,23 @@
+# What NOT to upload to Vercel.
+#
+# IMPORTANT: when this file exists, Vercel uses it INSTEAD of .gitignore.
+# That is deliberate and load-bearing here: `.chroma/` is git-ignored (it is
+# derived data) but MUST ship with the deployment, because a serverless
+# filesystem is read-only and the index cannot be built at request time.
+
+.venv/
+.git/
+.github/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Not needed at runtime; excluded to keep the bundle smaller.
+tests/
+eval/
+.DS_Store
+.env
+
+# NOTE: .chroma/ is intentionally absent from this list -- it must upload.
