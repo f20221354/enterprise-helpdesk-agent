@@ -373,9 +373,14 @@ instance internally, so an instance-level override is never seen.
 - **Auto-deploy on push is not wired up.** The Vercel account and the GitHub
   repo owner are different accounts, so `vercel link` could not connect them.
   Deploys are CLI-only (`vercel deploy --prod`).
-- **The deployment is behind Vercel Authentication.** Use
-  `vercel curl <url>` to reach it, or disable Deployment Protection in project
-  settings to make it publicly viewable.
+- **The deployment is public and unauthenticated.** Vercel Authentication is
+  disabled so the URL can be shared. `api/index.py` supports an optional
+  `HELPDESK_HTTP_TOKEN` bearer check, currently unset. That is a deliberate
+  trade for a shareable demo, and it is safe only while the agent runs its
+  deterministic path: with no model key configured, a request costs nothing
+  but compute. **Do not set a model API key on this public deployment** — an
+  open endpoint that spends money per request is an invitation. Demo the LLM
+  path locally instead, or set `HELPDESK_HTTP_TOKEN` first.
 
 ## Project layout
 
